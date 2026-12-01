@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sea</title>
+<style>
+  /* ===== STYLE: edit colors/sizes here ===== */
+  html,body{margin:0;height:100%;overflow:hidden;background:#000}
+  body.idle{cursor:none}                       /* hides mouse when idle */
+  #sea,#fx{position:fixed;inset:0;width:100%;height:100%;display:block;pointer-events:none}
+  #sea{pointer-events:auto}
+  /* Clock + date box. Size scales with the screen (1080p, 4K, ultrawide) */
+  #clockbox{position:fixed;top:3vh;right:3vw;width:min(17vh,12vw);text-align:center;
+         opacity:0;transition:opacity 3s ease-in, transform 20s ease-in-out;}
+  #clockbox.show{opacity:1}
+  #clock{width:100%;height:min(17vh,12vw);display:block;opacity:var(--op,.92)}  /* only the clock dims at night */
+  /* Date under the clock: always clearly visible (day and night). Edit size/colour here. */
+  #date{display:inline-block;color:#fff;font:500 min(2.9vh,2.1vw) "Segoe UI",Helvetica,Arial,sans-serif;letter-spacing:.1em;
+        margin-top:1.2vh;padding:.5vh 1.1vh;border-radius:2vh;background:rgba(0,0,0,.28);white-space:nowrap;
+        text-transform:uppercase;text-shadow:0 0 4px rgba(0,0,0,.9),0 1px 10px rgba(0,0,0,.7)}
+</style>
+</head>
+<body>
+<canvas id="sea"></canvas>
+<canvas id="fx"></canvas>
+
+<div id="clockbox">
+  <!-- Analog clock. Drawn by drawClock() below -->
+  <svg id="clock" viewBox="-100 -100 200 200">
+    <circle r="94" fill="rgba(0,0,0,.18)" stroke="#fff" stroke-width="3"/>
+    <g id="ticks" stroke="#fff"></g>
+    <line id="hh" stroke="#fff" stroke-width="6" stroke-linecap="round" y2="-48"/>
+    <line id="mh" stroke="#fff" stroke-width="4" stroke-linecap="round" y2="-70"/>
+    <line id="sh" stroke="#ff6b5a" stroke-width="2" stroke-linecap="round" y2="-78" y1="12"/>
+    <circle r="5" fill="#fff"/>
+  </svg>
+  <div id="date"></div>
+</div>
+
+<script>
+/* ================= SETTINGS (easy to edit) ================= */
+const LAT = 32.0853, LON = 34.7818;   // Tel Aviv. Change for your own city (sun, stars, weather use it).
+const TZ  = null;                     // null = use THIS computer's clock and timezone.
+                                      // To force a fixed timezone instead: "Asia/Jerusalem"
+const WAVE_CALMNESS = 1.0;            // used when no weather data: 0.5 = more wavy, 1.5 = calmer
+const USE_LIVE_WEATHER = true;        // waves + clouds + fog follow real weather (Open-Meteo, free, no key)
+const WEATHER_REFRESH_MINUTES = 30;
+const SHOW_DATE = true;               // small date under the clock
+const CLICK_FULLSCREEN = true;        // one click anywhere = fullscreen (Esc leaves, built into the browser)
+const PREFER_SECOND_SCREEN = false;   // true = fullscreen on the other monitor (Chrome/Edge ask permission once)
+const SHOW_REAL_STARS = true;         // real bright stars + planets for your date/place
+const SHOW_CONSTELLATIONS = true;     // faint lines between bright stars
+const VIEW_AZIMUTH = 180;             // compass direction the camera faces for the stars: 180 = south, 270 = west, 90 = east
+const SHOW_STAR_NAMES = false;        // tiny labels for stars and planets
+const METEOR_SHOWERS = true;          // shooting stars, many on the real shower nights
+const CURSOR_HIDE_SECONDS = 3;        // hide mouse after this many idle seconds
+const TWILIGHT_HOURS = 0.9;           // (kept for reference, glow now follows sun height)
+const CAMERA_BREATH_SECONDS = 16;     // one slow "breath" of the camera
+const CLOCK_SHIFT_MINUTES = 3;        // clock moves slightly this often (burn-in protection)
+const CLOCK_SHIFT_PIXELS = 18;        // how far it moves
+const CLOCK_OPACITY_DAY = 0.92, CLOCK_OPACITY_NIGHT = 0.6;
+const MAX_RENDER_PIXELS = 3.0e6;      // sea is rendered at most this many pixels, then scaled up
+const BIRDS_AND_SHIPS = true;         // occasional bird flock or ship on the horizon
+/* testing helpers (leave null for normal use) */
+const DEBUG_HOUR = null;              // e.g. 6.5 to test 06:30
+const DEBUG_DATE = null;              // e.g. "2026-12-14" to test a date
+const DEBUG_WEATHER = null;           // e.g. {cloud:80, wind:35, wave:1.8, fog:false}
+const DEBUG_METEORS = false;          // force meteors now
+
+/* ================= TIME ================= */
+function israelNow(){   // (name kept) = the clock in use: this computer, or TZ above
+  const d = DEBUG_DATE ? new Date(DEBUG_DATE+"T12:00:00Z") : new Date();
+  const fmt=(o)=>new Intl.DateTimeFormat("en-GB",Object.assign({timeZone:TZ||undefined,hour12:false},o))
+    .formatToParts(d).reduce((a,x)=>(a[x.type]=+x.value,a),{});
+  const p=fmt({year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric"});
+  if(DEBUG_DATE){const q=new Intl.DateTimeFormat("en-GB",{timeZone:TZ||undefined,hour12:false,hour:"numeric",minute:"numeric",second:"numeric"})
+    .formatToParts(new Date()).reduce((a,x)=>(a[x.type]=+x.value,a),{});p.hour=q.hour;p.minute=q.minute;p.second=q.second;}
+  return p;
+}
+function clockOffsetHours(){ // UTC offset (hours) of the clock being used
+  if(!TZ) return -new Date().getTimezoneOffset()/60;
+  const n=new Date();
+  const q=new Intl.DateTimeFormat("en-GB",{timeZone:TZ,hour12:false,year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric"})
+    .formatToParts(n).reduce((a,x)=>(a[x.type]=+x.value,a),{});
+  const asUTC=Date.UTC(q.year,q.month-1,q.day,q.hour%24,q.minute,q.second);
+  return Math.round((asUTC-Math.floor(n.getTime()/1000)*1000)/3600000);
+}
+const smooth=(a,b,x)=>{x=Math.min(Math.max((x-a)/(b-a),0),1);return x*x*(3-2*x);};
+const RAD=Math.PI/180;
+
+/* ================= SUNRISE / SUNSET (NOAA formula) =================
+   rise = hour on the clock; set = rise + day length (can pass 24) */
+function sunTimes(y,m,d){
+  const N=Math.floor(Date.UTC(y,m-1,d)/86400000)-Math.floor(Date.UTC(y,0,0)/86400000);
+  const g=(357.5291+0.98560028*(N-1))*RAD;
+  const eq=229.18*(0.000075+0.001868*Math.cos(g)-0.032077*Math.sin(g)-0.014615*Math.cos(2*g)-0.040849*Math.sin(2*g));
+  const decl=0.006918-0.399912*Math.cos(g)+0.070257*Math.sin(g)-0.006758*Math.cos(2*g)+0.000907*Math.sin(2*g)-0.002697*Math.cos(3*g)+0.00148*Math.sin(3*g);
+  const ha=Math.acos(Math.cos(90.833*RAD)/(Math.cos(LAT*RAD)*Math.cos(decl))-Math.tan(LAT*RAD)*Math.tan(decl))/RAD;
+  const noon=(720-4*LON-eq)/60+clockOffsetHours();
+  const len=2*ha/15, rise=((noon-len/2)%24+24)%24;
+  return {rise, set:rise+len, len};
+}
+
+/* ================= MOON PHASE (real, by date) ================= 0 new, .5 full */
+function moonPhase(p){
+  const t=Date.UTC(p.year,p.month-1,p.day,12);
+  const days=(t-Date.UTC(2000,0,6,18,14))/86400000, syn=29.530588853;
+  return ((days%syn)+syn)%syn/syn;
+}
+
+/* ================= SUN & MOON PATH (smooth, continuous) =================
+   One smooth curve for the whole 24h: height crosses 0 exactly at sunrise/sunset.
+   No switching between sun and moon, so day/dusk/night blend with no jumps.
+   The moon uses the same curve, shifted by the real moon phase (rises ~50 min later each day). */
+function bodyPath(hour,transit,halfDay,maxEl){
+  const dh=(((hour-transit)%24)+36)%24-12;                  // hours from transit, -12..12
+  const c0=Math.cos(Math.PI*halfDay/12);
+  const el=maxEl*(Math.cos(Math.PI*dh/12)-c0)/(1-c0);
+  const az=Math.max(-1.6,Math.min(1.6,0.6*dh/halfDay));      // left (east) -> right (west)
+  return {el,dir:[Math.sin(az)*Math.cos(el),Math.sin(el),-Math.cos(az)*Math.cos(el)]};
+}
+function skyState(hour,t,phase){
+  const transit=t.rise+t.len/2, hd=t.len/2;
+  const sun=bodyPath(hour,transit,hd,0.30);
+  const moon=bodyPath(hour,transit+phase*24,hd,0.30);
+  const el=sun.el;
+  return {sun,moon,
+    dayAmt:smooth(-0.10,0.10,el),                 // overall brightness
+    warm:1-smooth(0,0.10,Math.abs(el+0.005)),     // orange/pink glow around sunrise/sunset
+    star:1-smooth(-0.20,0.0,el),                  // stars fade in slowly after sunset
+    glare:smooth(0.12,0.30,el),                   // bright sun glare around noon
+    sunV:smooth(-0.04,0.03,sun.el),               // sun disc visibility
+    moonV:smooth(-0.03,0.05,moon.el)};
+}
+
+/* ================= WEATHER (Open-Meteo, refreshed every 30 min) ================= */
+const weather={cloud:0.15,calm:WAVE_CALMNESS,fog:0};            // current (smoothed) values
+const wTarget={cloud:0.15,calm:WAVE_CALMNESS,fog:0};            // what the last forecast says
+function applyWeather(w){
+  // wave height (m) is best; otherwise wind speed (km/h)
+  let calm=WAVE_CALMNESS;
+  if(w.wave!=null) calm=Math.max(0.5,Math.min(1.6,1.45-0.5*w.wave));
+  else if(w.wind!=null) calm=Math.max(0.5,Math.min(1.6,1.5-w.wind/40));
+  wTarget.calm=calm;
+  if(w.cloud!=null) wTarget.cloud=Math.max(0,Math.min(1,w.cloud/100));
+  wTarget.fog=w.fog?1:0;
+}
+async function loadWeather(){
+  if(!USE_LIVE_WEATHER) return;
+  if(DEBUG_WEATHER){applyWeather(DEBUG_WEATHER);return;}
+  try{
+    const a=await fetch("https://api.open-meteo.com/v1/forecast?latitude="+LAT+"&longitude="+LON+"&current=cloud_cover,wind_speed_10m,weather_code");
+    const j=(await a.json()).current;
+    let wave=null;
+    try{const b=await fetch("https://marine-api.open-meteo.com/v1/marine?latitude="+LAT+"&longitude="+LON+"&current=wave_height");
+        const v=(await b.json()).current.wave_height; if(typeof v==="number") wave=v;}catch(e){}
+    applyWeather({cloud:j.cloud_cover,wind:j.wind_speed_10m,wave:wave,fog:j.weather_code===45||j.weather_code===48});
+  }catch(e){ /* offline: keep last values, or the calm defaults */ }
+}
+loadWeather(); setInterval(loadWeather,WEATHER_REFRESH_MINUTES*60000);
+if(DEBUG_WEATHER){Object.assign(weather,{cloud:(DEBUG_WEATHER.cloud||0)/100});}
+
+/* ================= WEBGL OCEAN ================= */
+const cv=document.getElementById("sea");
+const gl=cv.getContext("webgl");
+const vs="attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}";
+const fs=`
+precision highp float;
+uniform vec2 R; uniform float T,CALM,DAY,WARM,STAR,PHASE,HZ,ZOOM,SWAY,CLOUD,GLARE,MIST,SUNV,MOONV;
+uniform vec3 LS,LM; /* LS = sun direction, LM = moon direction */
+float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float a=.5,s=0.;for(int i=0;i<5;i++){s+=a*noise(p);p=p*2.03+7.1;a*=.5;}return s;}
+float H(vec2 p){                                     /* wave height */
+  float t=T*.35;
+  float h=0.;
+  h+=sin(dot(p,vec2(.8,.6))*.7+t*1.1)*.5;
+  h+=sin(dot(p,vec2(-.5,.85))*1.3+t*1.4)*.25;
+  h+=fbm(p*.9+vec2(t*.4,t*.25))*.7;
+  h+=fbm(p*2.8-vec2(t*.5,-t*.3))*.25;
+  h+=fbm(p*7.0+vec2(t*.8,t*.6))*.07;
+  return h/CALM;
+}
+vec3 N(vec2 p,float dist){
+  float e=.03+dist*.004; float h=H(p);
+  float s=.18/(1.+dist*.03);
+  return normalize(vec3((h-H(p+vec2(e,0.)))*s/e,1.,(h-H(p+vec2(0.,e)))*s/e));
+}
+float moonIllum(){return (1.-cos(6.2831853*PHASE))*.5;}   /* 0..1 lit fraction */
+
+vec3 skyCol(vec3 d,float bodies){
+  float up=clamp(d.y,0.,1.);
+  vec3 dayTop=vec3(.12,.36,.78), dayHor=vec3(.70,.82,.92);
+  vec3 nightTop=vec3(.004,.01,.04), nightHor=vec3(.03,.05,.10);
+  vec3 top=mix(nightTop,dayTop,DAY), hor=mix(nightHor,dayHor,DAY);
+  vec3 c=mix(hor,top,pow(up,.45));
+  /* sunrise / sunset glow: orange near the horizon, pink higher, purple above */
+  vec2 df=normalize(d.xz+1e-4), lf=normalize(LS.xz+1e-4);
+  float side=pow(max(dot(df,lf),0.),2.)*.75+.25;
+  float band=exp(-up*4.5);
+  c=mix(c,vec3(1.,.42,.12),WARM*band*side*.85);
+  float pinkB=smoothstep(.02,.18,up)*(1.-smoothstep(.18,.7,up));
+  c=mix(c,vec3(.85,.38,.55),WARM*pinkB*side*.55);
+  c=mix(c,vec3(.35,.25,.55),WARM*smoothstep(.3,.8,up)*.25);
+  /* clouds (amount follows real weather), drifting slowly, warm-lit at sunrise/sunset */
+  vec2 cp=d.xz/(d.y+.25)*1.2+vec2(T*.010,T*.002);
+  float cn=fbm(cp*1.5);
+  float cl=smoothstep(.62-.40*CLOUD,.90-.40*CLOUD,cn);
+  vec3 cc=mix(vec3(.05,.06,.1),vec3(1.),DAY)*(.7+.3*up);
+  cc=mix(cc,vec3(1.,.62,.4),WARM*.7);
+  cc=mix(cc,cc*.55,CLOUD*.6);                              /* heavier, greyer when overcast */
+  c=mix(c,cc,cl*(.4+.5*CLOUD)*smoothstep(0.,.2,d.y));
+  c=mix(c,vec3(dot(c,vec3(.33))),CLOUD*.4);
+  /* faint procedural stars as a background; real bright stars are drawn on the overlay */
+  vec2 sp=floor(d.xz/(d.y+.3)*300.);
+  float sh=hash(sp);
+  float st=step(.9972,sh)*STAR*smoothstep(.05,.3,d.y)*(.75+.25*sin(T*2.+sh*60.))*(1.-CLOUD*.7);
+  c+=st*.55*(1.-cl*.8);
+  /* sun: bigger near the horizon, with glare around noon */
+  float cs=clamp(dot(d,LS),-1.,1.), angS=acos(cs);
+  float rs=.0145*(1.+.55*(1.-smoothstep(0.,.2,LS.y)));
+  vec3 sc=mix(vec3(1.,.92,.75),vec3(1.,.5,.2),WARM);
+  c+=sc*(smoothstep(rs*1.08,rs*.92,angS)*3.+pow(max(cs,0.),200.)*.8+pow(max(cs,0.),12.)*.25
+        +GLARE*(pow(max(cs,0.),5.)*.12+pow(max(cs,0.),60.)*.3))*SUNV*bodies*(1.-CLOUD*.5);
+  /* moon: real phase, bigger and orange when low */
+  float lowM=1.-smoothstep(0.,.25,LM.y);
+  float rM=.021*(1.+1.1*lowM);
+  vec3 rgt=normalize(cross(vec3(0.,1.,0.),LM)), upv=cross(LM,rgt);
+  vec2 q=vec2(dot(d,rgt),dot(d,upv))/rM;
+  float r2=dot(q,q), fadeM=MOONV*bodies*(1.-DAY*.8)*(1.-CLOUD*.5);
+  float ph=6.2831853*PHASE, illum=moonIllum();
+  if(r2<1.&&dot(d,LM)>0.){
+    vec3 nn=vec3(q.x,q.y,sqrt(1.-r2));
+    float lit=smoothstep(-.02,.06,dot(nn,vec3(-sin(ph),0.,-cos(ph))));
+    float tex=.75+.25*fbm(q*4.+3.);
+    vec3 mc=mix(vec3(.92,.93,.88),vec3(1.,.72,.45),lowM*.7)*tex;
+    vec3 mcol=mix(c+vec3(.015,.02,.03)*tex,mc,lit);        /* dark side see-through (earthshine) */
+    c=mix(c,mcol,smoothstep(1.,.93,sqrt(r2))*fadeM);
+  }
+  c+=vec3(.4,.5,.7)*pow(max(dot(d,LM),0.),120.)*.28*illum*fadeM;
+  return c;
+}
+void main(){
+  vec2 uv=(gl_FragCoord.xy*2.-R)/R.y;                /* scales with any resolution/aspect */
+  vec3 ro=vec3(0.,2.2,0.);
+  vec3 rd=normalize(vec3(uv.x+SWAY,uv.y-HZ,-ZOOM));   /* slow camera breathing */
+  vec3 col;
+  float moonLight=(.12+.88*moonIllum())*MOONV*(1.-DAY);
+  if(rd.y<-.002){
+    float dist=(-ro.y)/rd.y;
+    vec3 hp=ro+rd*dist;
+    vec2 wp=hp.xz*.5;
+    vec3 n=N(wp,dist*.2);
+    n=normalize(mix(vec3(0.,1.,0.),n,1./(1.+dist*.01)));
+    float fres=.02+.98*pow(1.-max(dot(n,-rd),0.),5.);
+    vec3 rf=reflect(rd,n); rf.y=abs(rf.y);
+    vec3 refl=skyCol(normalize(rf),1.);
+    vec3 deep=mix(vec3(.0,.01,.03),vec3(.0,.17,.24),DAY);
+    vec3 shallow=mix(vec3(.0,.02,.05),vec3(.03,.38,.40),DAY);
+    deep=mix(deep,deep*vec3(.8,.9,.9)+.02,CLOUD*.5);
+    float h=H(wp);
+    vec3 water=mix(deep,shallow,clamp(h*.5+.35,0.,1.)*.8);
+    col=mix(water,refl,clamp(fres,0.,1.));
+    float glit=smoothstep(.45,.9,fbm(wp*14.+T*.8));
+    float noC=1.-CLOUD*.6;
+    /* sun glitter + path of light */
+    vec3 lcS=mix(vec3(1.,.85,.6),vec3(1.,.5,.25),WARM);
+    vec3 hvS=normalize(LS-rd);
+    col+=lcS*pow(max(dot(n,hvS),0.),900.)*6.*(.4+glit)*SUNV*noC*(1.+GLARE*.5);
+    float pathS=pow(max(dot(normalize(vec3(rd.x,0.,rd.z)),normalize(vec3(LS.x,0.,LS.z))),0.),60.);
+    col+=lcS*pathS*.22*(.5+fbm(wp*3.+T*.2))*SUNV*noC;
+    /* moon glitter + path */
+    vec3 lcM=mix(vec3(.7,.8,1.),vec3(1.,.8,.6),1.-smoothstep(0.,.25,LM.y));
+    vec3 hvM=normalize(LM-rd);
+    col+=lcM*pow(max(dot(n,hvM),0.),1200.)*2.*(.4+glit)*moonLight*noC;
+    float pathM=pow(max(dot(normalize(vec3(rd.x,0.,rd.z)),normalize(vec3(LM.x,0.,LM.z))),0.),60.);
+    col+=lcM*pathM*.08*(.5+fbm(wp*3.+T*.2))*moonLight*noC;
+    float foam=smoothstep(.9,1.15,h*CALM)*.25;
+    col+=vec3(foam)*mix(.2,1.,DAY);
+    float fog=exp(-dist*(.012+MIST*.03));
+    vec2 nf=normalize(vec2(rd.x,rd.z));
+    col=mix(skyCol(vec3(nf.x,.0,nf.y),0.)*.95,col,fog);
+  } else {
+    col=skyCol(normalize(vec3(rd.x,max(rd.y,0.),rd.z)),1.);
+  }
+  /* morning mist: pale, slowly moving haze hugging the horizon */
+  float mband=exp(-abs(rd.y)*7.)*(.65+.35*fbm(vec2(uv.x*2.+T*.02,uv.y*4.)));
+  vec3 mcl=mix(vec3(.30,.33,.40),vec3(.86,.80,.78),DAY)+vec3(.15,.05,0.)*WARM;
+  col=mix(col,mcl,clamp(MIST*mband*.8+MIST*.12,0.,.9));
+  col=1.-exp(-col*1.25);
+  col=pow(col,vec3(.9));
+  col*=1.-.25*dot(uv*.5,uv*.5);
+  col+=(hash(gl_FragCoord.xy+T)-.5)*.025;          /* film grain: looks like video */
+  gl_FragColor=vec4(col,1.);
+}`;
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);
+  if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(o));return o;}
+const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,fs));
+gl.linkProgram(pr);gl.useProgram(pr);
+gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+const loc=gl.getAttribLocation(pr,"p");gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+const U=n=>gl.getUniformLocation(pr,n);
+
+const fx=document.getElementById("fx"), fc=fx.getContext("2d");
+function resize(){
+  // Render size: native resolution, capped to MAX_RENDER_PIXELS (so 4K stays smooth)
+  const w=innerWidth*(devicePixelRatio||1), h=innerHeight*(devicePixelRatio||1);
+  const k=Math.min(1,Math.sqrt(MAX_RENDER_PIXELS/(w*h)));
+  cv.width=Math.round(w*k); cv.height=Math.round(h*k);
+  gl.viewport(0,0,cv.width,cv.height);
+  fx.width=innerWidth; fx.height=innerHeight;
+}
+addEventListener("resize",resize);resize();
+
+/* ================= REAL STARS & PLANETS =================
+   Bright stars: J2000 positions (approximate: ignores ~0.4 degrees of precession).
+   Planets: simplified orbital elements (accurate to about 1 degree, fine for a picture).
+   By default the view faces SOUTH (VIEW_AZIMUTH). It is a narrow window (about 25 degrees
+   high), so only a few stars are in view at any moment; change VIEW_AZIMUTH to look elsewhere. Note: the sun/moon follow a smooth
+   decorative arc, so they are not at their exact true sky positions. */
+const STARS={ // name:[RA hours, Dec degrees, magnitude]
+ Sirius:[6.752,-16.716,-1.46],Arcturus:[14.261,19.182,-.05],Vega:[18.616,38.784,.03],Capella:[5.278,45.998,.08],
+ Rigel:[5.242,-8.202,.13],Procyon:[7.655,5.225,.34],Betelgeuse:[5.919,7.407,.42],Altair:[19.846,8.868,.76],
+ Aldebaran:[4.599,16.509,.85],Antares:[16.49,-26.432,1.09],Spica:[13.42,-11.161,.97],Pollux:[7.755,28.026,1.14],
+ Fomalhaut:[22.961,-29.622,1.16],Deneb:[20.69,45.28,1.25],Regulus:[10.14,11.967,1.35],Castor:[7.577,31.888,1.58],
+ Bellatrix:[5.419,6.35,1.64],Elnath:[5.438,28.608,1.65],Alnilam:[5.603,-1.202,1.69],Alnitak:[5.679,-1.943,1.74],
+ Mintaka:[5.533,-.299,2.23],Saiph:[5.796,-9.67,2.07],Alioth:[12.9,55.96,1.77],Dubhe:[11.062,61.751,1.79],
+ Mizar:[13.399,54.925,2.04],Alkaid:[13.792,49.313,1.86],Merak:[11.031,56.382,2.37],Phecda:[11.897,53.695,2.44],
+ Megrez:[12.257,57.033,3.31],Polaris:[2.53,89.264,1.98],Hamal:[2.12,23.463,2.0],Algol:[3.136,40.956,2.1],
+ Mirfak:[3.405,49.861,1.8],Alpheratz:[.139,29.09,2.06],Mirach:[1.162,35.62,2.05],Schedar:[.675,56.537,2.24],
+ Caph:[.153,59.15,2.27],Navi:[.945,60.717,2.47],Ruchbah:[1.43,60.235,2.68],Segin:[1.907,63.67,3.37],
+ Markab:[23.079,15.205,2.49],Scheat:[23.063,28.083,2.42],Algenib:[.22,15.184,2.83],Denebola:[11.818,14.572,2.14],
+ Algieba:[10.333,19.842,2.28],Zosma:[11.235,20.524,2.56],Shaula:[17.56,-37.104,1.63],Dschubba:[16.005,-22.622,2.32],
+ Rasalhague:[17.582,12.56,2.08],Eltanin:[17.943,51.489,2.23],Alphard:[9.46,-8.659,1.98],Alphecca:[15.578,26.715,2.23],
+ Kochab:[14.845,74.156,2.08],Menkalinan:[5.992,44.947,1.9],Alhena:[6.629,16.399,1.93],Mirzam:[6.378,-17.956,1.98],
+ Wezen:[7.14,-26.393,1.84],Adhara:[6.977,-28.972,1.5],Sadr:[20.37,40.257,2.23],Albireo:[19.512,27.96,3.2],
+ Gienah:[20.77,33.97,2.46],Diphda:[.726,-17.987,2.04],Menkar:[3.038,4.09,2.5],Enif:[21.736,9.875,2.38],
+ Sabik:[17.173,-15.725,2.4],Alcyone:[3.791,24.105,2.87],Nunki:[18.921,-26.297,2.05],KausAustralis:[18.403,-34.385,1.85]
+};
+const LINES=[ // constellation lines (pairs of star names)
+ ["Betelgeuse","Bellatrix"],["Bellatrix","Mintaka"],["Mintaka","Alnilam"],["Alnilam","Alnitak"],["Alnitak","Saiph"],
+ ["Saiph","Rigel"],["Rigel","Mintaka"],["Betelgeuse","Alnitak"],                                  /* Orion */
+ ["Alkaid","Mizar"],["Mizar","Alioth"],["Alioth","Megrez"],["Megrez","Dubhe"],["Dubhe","Merak"],["Merak","Phecda"],["Phecda","Megrez"], /* Big Dipper */
+ ["Caph","Schedar"],["Schedar","Navi"],["Navi","Ruchbah"],["Ruchbah","Segin"],                   /* Cassiopeia */
+ ["Regulus","Algieba"],["Algieba","Zosma"],["Zosma","Denebola"],                                  /* Leo */
+ ["Deneb","Sadr"],["Sadr","Albireo"],["Gienah","Sadr"],                                           /* Cygnus */
+ ["Alpheratz","Scheat"],["Scheat","Markab"],["Markab","Algenib"],["Algenib","Alpheratz"],         /* Great Square */
+ ["Dschubba","Antares"],["Antares","Shaula"],                                                     /* Scorpius */
+ ["Castor","Pollux"],["Capella","Menkalinan"],["Elnath","Aldebaran"]];
+const PLANETS={ // [a,da, e,de, I,dI, L,dL, peri,dperi, node,dnode] per century (J2000)
+ Mercury:[.38709927,.00000037,.20563593,.00001906,7.00497902,-.00594749,252.2503235,149472.67411175,77.45779628,.16047689,48.33076593,-.12534081],
+ Venus:[.72333566,.0000039,.00677672,-.00004107,3.39467605,-.0007889,181.9790995,58517.81538729,131.60246718,.00268329,76.67984255,-.27769418],
+ Earth:[1.00000261,.00000562,.01671123,-.00004392,-.00001531,-.01294668,100.46457166,35999.37244981,102.93768193,.32327364,0,0],
+ Mars:[1.52371034,.00001847,.0933941,.00007882,1.84969142,-.00813131,-4.55343205,19140.30268499,-23.94362959,.44441088,49.55953891,-.29257343],
+ Jupiter:[5.202887,-.00011607,.04838624,-.00013253,1.30439695,-.00183714,34.39644051,3034.74612775,14.72847983,.21252668,100.47390909,.20469106],
+ Saturn:[9.53667594,-.0012506,.05386179,-.00050991,2.48599187,.00193609,49.95424423,1222.49362201,92.59887831,-.41897216,113.66242448,-.28867794]};
+const PLANET_LOOK={Mercury:[0,"#cfc8bd"],Venus:[-3.8,"#fff6dc"],Mars:[.6,"#ff8a63"],Jupiter:[-2.1,"#ffeccc"],Saturn:[.7,"#e8d9a0"]};
+function helio(n,Tc){
+  const e=PLANETS[n],v=i=>e[i*2]+e[i*2+1]*Tc;
+  const a=v(0),ec=v(1),I=v(2)*RAD,L=v(3),peri=v(4),node=v(5)*RAD;
+  const M=((L-peri)%360)*RAD, w=(peri*RAD-node);
+  let E=M;for(let i=0;i<8;i++)E=M+ec*Math.sin(E);
+  const xp=a*(Math.cos(E)-ec), yp=a*Math.sqrt(1-ec*ec)*Math.sin(E);
+  const cw=Math.cos(w),sw=Math.sin(w),cO=Math.cos(node),sO=Math.sin(node),cI=Math.cos(I),sI=Math.sin(I);
+  return [(cw*cO-sw*sO*cI)*xp+(-sw*cO-cw*sO*cI)*yp,(cw*sO+sw*cO*cI)*xp+(-sw*sO+cw*cO*cI)*yp,sw*sI*xp+cw*sI*yp];
+}
+function planetRaDec(n,Tc){
+  const p=helio(n,Tc), e=helio("Earth",Tc), x=p[0]-e[0], y=p[1]-e[1], z=p[2]-e[2], ob=23.43928*RAD;
+  const ye=y*Math.cos(ob)-z*Math.sin(ob), ze=y*Math.sin(ob)+z*Math.cos(ob);
+  return {ra:((Math.atan2(ye,x)/RAD/15)+24)%24, dec:Math.asin(ze/Math.sqrt(x*x+y*y+z*z))/RAD};
+}
+function toAltAz(raH,decDeg,lstDeg){            // returns [altitude, azimuth from north] in radians
+  const H=(lstDeg-raH*15)*RAD, d=decDeg*RAD, la=LAT*RAD;
+  const alt=Math.asin(Math.sin(d)*Math.sin(la)+Math.cos(d)*Math.cos(la)*Math.cos(H));
+  const az=Math.atan2(-Math.sin(H)*Math.cos(d), Math.sin(d)*Math.cos(la)-Math.cos(d)*Math.sin(la)*Math.cos(H));
+  return [alt,(az+2*Math.PI)%(2*Math.PI)];
+}
+// screen position of a sky point (same projection as the sea shader). View faces south.
+function project(alt,az,cam){
+  const f=az-VIEW_AZIMUTH*RAD, dx=Math.sin(f)*Math.cos(alt), dy=Math.sin(alt), fwd=Math.cos(f)*Math.cos(alt);
+  if(fwd<=0.05) return null;
+  const ux=cam.ZOOM*dx/fwd-cam.SWAY, uy=cam.HZ+cam.ZOOM*dy/fwd, W=fx.width, Hh=fx.height;
+  return [(ux*Hh+W)/2, Hh*(1-uy)/2];
+}
+function drawStars(date,cam,star,cloud){
+  const jd=date.getTime()/86400000+2440587.5, d=jd-2451545;
+  const lst=((280.46061837+360.98564736629*d+LON)%360+360)%360, Tc=d/36525, s=fx.height/1080;
+  const A=star*(1-cloud*.75), pos={};
+  const pts=(n,ra,dec)=>{const aa=toAltAz(ra,dec,lst); if(aa[0]<0.01) return null; return project(aa[0],aa[1],cam);};
+  for(const n in STARS){pos[n]=pts(n,STARS[n][0],STARS[n][1]);}
+  if(SHOW_CONSTELLATIONS){
+    fc.strokeStyle="rgba(170,200,255,"+(.16*A)+")";fc.lineWidth=1*s;fc.beginPath();
+    for(const l of LINES){const a=pos[l[0]],b=pos[l[1]]; if(a&&b){fc.moveTo(a[0],a[1]);fc.lineTo(b[0],b[1]);}}
+    fc.stroke();
+  }
+  const dot=(p,mag,col,name)=>{ if(!p||p[1]>fx.height*.5||p[1]<0||p[0]<0||p[0]>fx.width) return;
+    const r=Math.max(.9,(3.6-mag)*.9)*s, tw=.85+.15*Math.sin(Date.now()/400+p[0]);
+    const g=fc.createRadialGradient(p[0],p[1],0,p[0],p[1],r*5);
+    g.addColorStop(0,col.replace("A",(A*tw).toFixed(3)));g.addColorStop(1,col.replace("A","0"));
+    fc.fillStyle=g;fc.beginPath();fc.arc(p[0],p[1],r*5,0,7);fc.fill();
+    fc.fillStyle="rgba(255,255,255,"+(A*tw)+")";fc.beginPath();fc.arc(p[0],p[1],r*.8,0,7);fc.fill();
+    if(SHOW_STAR_NAMES&&name&&mag<1.7){fc.fillStyle="rgba(255,255,255,"+(A*.6)+")";fc.font=(11*s)+"px sans-serif";fc.fillText(name,p[0]+8*s,p[1]-6*s);}};
+  for(const n in STARS) dot(pos[n],STARS[n][2],"rgba(200,220,255,A)",n);
+  for(const n in PLANET_LOOK){const rd=planetRaDec(n,Tc);dot(pts(n,rd.ra,rd.dec),PLANET_LOOK[n][0],"rgba(255,235,200,A)",n);}
+}
+
+/* ================= METEORS (shooting stars) =================
+   Real shower nights: more meteors within +-3 days of the peak. Rates are exaggerated so you can see them. */
+const SHOWERS=[["Quadrantids",1,3,3],["Lyrids",4,22,2],["Eta Aquariids",5,6,2],["Perseids",8,12,4],
+               ["Orionids",10,21,2],["Leonids",11,17,2],["Geminids",12,14,5],["Ursids",12,22,2]]; // name,month,day,per-minute at peak
+let meteors=[],lastMeteorT=0;
+function meteorRate(p){   // meteors per minute tonight
+  let r=0.2;            // a rare random one on any night
+  const now=Date.UTC(p.year,p.month-1,p.day);
+  for(const s of SHOWERS){
+    for(const yr of [p.year-1,p.year,p.year+1]){
+      const dd=Math.abs(now-Date.UTC(yr,s[1]-1,s[2]))/86400000;
+      if(dd<=3) r=Math.max(r,s[3]*(1-dd/4));
+    }
+  }
+  return r;
+}
+function updateMeteors(dt,p,star,cloud){
+  if(!METEOR_SHOWERS) return;
+  if(star>.7 && cloud<.7 && Math.random()<meteorRate(p)/60*dt) spawnMeteor();
+  if(DEBUG_METEORS && !meteors.length) spawnMeteor(true);
+  const s=fx.height/1080;
+  meteors=meteors.filter(m=>(m.t+=dt)<m.life);
+  for(const m of meteors){
+    const k=m.t/m.life, hx=m.x+m.dx*k*m.len, hy=m.y+m.dy*k*m.len, tx=m.x+m.dx*Math.max(0,k-.35)*m.len, ty=m.y+m.dy*Math.max(0,k-.35)*m.len;
+    const g=fc.createLinearGradient(tx,ty,hx,hy);
+    g.addColorStop(0,"rgba(255,255,255,0)");g.addColorStop(1,"rgba(255,255,255,"+(.95*(1-k*k))+")");
+    fc.strokeStyle=g;fc.lineWidth=2*s;fc.lineCap="round";fc.beginPath();fc.moveTo(tx,ty);fc.lineTo(hx,hy);fc.stroke();
+  }
+}
+function spawnMeteor(force){
+  const W=fx.width,Hh=fx.height,s=Hh/1080, a=(Math.random()<.5?1:-1)*(.35+Math.random()*.5);
+  meteors.push({x:W*(.1+.8*Math.random()),y:Hh*(.04+.2*Math.random()),dx:Math.sin(a),dy:Math.cos(a)*.7,
+    len:(force?260:150+Math.random()*250)*s,t:0,life:force?1.4:.6+Math.random()*.5});
+}
+
+/* ================= BIRDS & SHIPS (drawn on the overlay) ================= */
+function slotRand(n){const x=Math.sin(n*127.1)*43758.5453;return x-Math.floor(x);}
+function drawFx(nowMs,horizonY,dayAmt){
+  if(!BIRDS_AND_SHIPS) return;
+  const SLOT=15*60*1000, slot=Math.floor(nowMs/SLOT), prog=(nowMs%SLOT)/SLOT, r=slotRand(slot);
+  const W=fx.width, s=fx.height/1080;
+  const dark="rgba("+Math.round(20+40*(1-dayAmt))+","+Math.round(22+40*(1-dayAmt))+","+Math.round(28+45*(1-dayAmt))+",.75)";
+  if(r<0.3 && prog<0.8){                                 // ship crossing slowly
+    const p=prog/0.8, dirn=slotRand(slot+7)<.5?1:-1;
+    const x=dirn>0? -60*s+p*(W+120*s) : W+60*s-p*(W+120*s), y=horizonY+3*s;
+    fc.fillStyle=dark;
+    fc.fillRect(x-22*s,y-4*s,44*s,4*s);fc.fillRect(x-8*s,y-9*s,14*s,5*s);fc.fillRect(x+2*s,y-13*s,2*s,4*s);
+    if(dayAmt<.5){fc.fillStyle="rgba(255,220,140,.9)";fc.fillRect(x-1*s,y-8*s,2*s,2*s);}
+  } else if(r>0.7 && prog<0.12 && dayAmt>.15){           // a few distant birds flying across
+    const p=prog/0.12;
+    for(let i=0;i<4;i++){
+      const x=-40*s+p*(W*.6)+i*38*s+W*.15, y=horizonY-(60+i*14+slotRand(slot+i)*40)*s+Math.sin(p*9+i)*6*s;
+      const flap=Math.sin(nowMs/140+i*1.7)*5*s;
+      fc.strokeStyle=dark;fc.lineWidth=1.6*s;fc.beginPath();
+      fc.moveTo(x-9*s,y-flap);fc.quadraticCurveTo(x-4*s,y-flap-3*s,x,y);
+      fc.quadraticCurveTo(x+4*s,y-flap-3*s,x+9*s,y-flap);fc.stroke();
+    }
+  }
+}
+
+/* ================= MAIN LOOP ================= */
+let lastMs=0;
+function frame(ms){
+  const dt=Math.min(.1,(ms-lastMs)/1000||0.016);lastMs=ms;
+  const p=israelNow();
+  const hour=DEBUG_HOUR!==null?DEBUG_HOUR:(p.hour%24)+p.minute/60+p.second/3600;
+  const st=sunTimes(p.year,p.month,p.day), phase=moonPhase(p);
+  const s=skyState(hour,st,phase);
+  // weather eases toward the latest forecast (no sudden jumps)
+  const k=Math.min(1,dt*.15);
+  weather.cloud+=(wTarget.cloud-weather.cloud)*k;weather.calm+=(wTarget.calm-weather.calm)*k;weather.fog+=(wTarget.fog-weather.fog)*k;
+  // morning mist: early dawn (before to ~1.5h after sunrise), plus fog weather
+  const mist=Math.min(1,smooth(st.rise-0.9,st.rise-0.1,hour)*(1-smooth(st.rise+0.3,st.rise+1.7,hour))*.9+weather.fog*.6);
+  const t=ms/1000, ph=2*Math.PI*t/CAMERA_BREATH_SECONDS;
+  const cam={HZ:.25+.010*Math.sin(ph)+.004*Math.sin(ph*.37), ZOOM:1.6+.025*Math.sin(ph*.8+1), SWAY:.012*Math.sin(ph*.5+2)};
+  gl.uniform2f(U("R"),cv.width,cv.height);
+  gl.uniform1f(U("T"),t);
+  gl.uniform1f(U("CALM"),weather.calm);
+  gl.uniform1f(U("CLOUD"),weather.cloud);
+  gl.uniform1f(U("DAY"),s.dayAmt);
+  gl.uniform1f(U("WARM"),s.warm);
+  gl.uniform1f(U("STAR"),s.star);
+  gl.uniform1f(U("GLARE"),s.glare);
+  gl.uniform1f(U("MIST"),mist);
+  gl.uniform1f(U("SUNV"),s.sunV);
+  gl.uniform1f(U("MOONV"),s.moonV);
+  gl.uniform1f(U("PHASE"),phase);
+  gl.uniform1f(U("HZ"),cam.HZ);
+  gl.uniform1f(U("ZOOM"),cam.ZOOM);
+  gl.uniform1f(U("SWAY"),cam.SWAY);
+  gl.uniform3f(U("LS"),s.sun.dir[0],s.sun.dir[1],s.sun.dir[2]);
+  gl.uniform3f(U("LM"),s.moon.dir[0],s.moon.dir[1],s.moon.dir[2]);
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+  // overlay: real stars, meteors, birds, ships
+  fc.clearRect(0,0,fx.width,fx.height);
+  const horizonY=fx.height*(1-cam.HZ)/2;
+  if(SHOW_REAL_STARS&&s.star>.02){
+    const off=clockOffsetHours(), date=new Date(Date.UTC(p.year,p.month-1,p.day,0,0,0)+(hour-off)*3600000);
+    drawStars(date,cam,s.star,weather.cloud);
+  }
+  updateMeteors(dt,p,s.star,weather.cloud);
+  drawFx(Date.now(),horizonY,s.dayAmt);
+  drawClock(p,s.dayAmt);
+  requestAnimationFrame(frame);
+}
+
+/* ================= ANALOG CLOCK + DATE ================= */
+const box=document.getElementById("clockbox"), dateEl=document.getElementById("date");
+const ticks=document.getElementById("ticks");
+for(let i=0;i<60;i++){const l=document.createElementNS("http://www.w3.org/2000/svg","line");
+  const big=i%5===0;l.setAttribute("y1",-84);l.setAttribute("y2",big?-72:-78);
+  l.setAttribute("stroke-width",big?3:1);l.setAttribute("transform","rotate("+i*6+")");ticks.appendChild(l);}
+let lastShift=-1,lastDate="";
+function drawClock(p,dayAmt){
+  const h=p.hour%12,m=p.minute,s=p.second;
+  document.getElementById("hh").setAttribute("transform","rotate("+((h+m/60)*30)+")");
+  document.getElementById("mh").setAttribute("transform","rotate("+((m+s/60)*6)+")");
+  document.getElementById("sh").setAttribute("transform","rotate("+(s*6)+")");
+  if(SHOW_DATE){
+    const txt=new Date(Date.UTC(p.year,p.month-1,p.day,12)).toLocaleDateString(undefined,{timeZone:"UTC",weekday:"short",day:"numeric",month:"short"});
+    if(txt!==lastDate){lastDate=txt;dateEl.textContent=txt;}
+  } else dateEl.style.display="none";
+  // burn-in protection: dimmer at night, and a small position shift every few minutes
+  box.style.setProperty("--op",CLOCK_OPACITY_NIGHT+(CLOCK_OPACITY_DAY-CLOCK_OPACITY_NIGHT)*dayAmt);
+  const slot=Math.floor(Date.now()/(CLOCK_SHIFT_MINUTES*60000));
+  if(slot!==lastShift){lastShift=slot;
+    const dx=Math.round((slotRand(slot)*2-1)*CLOCK_SHIFT_PIXELS*innerHeight/1080);
+    const dy=Math.round((slotRand(slot+99)*2-1)*CLOCK_SHIFT_PIXELS*innerHeight/1080);
+    box.style.transform="translate("+dx+"px,"+dy+"px)";}
+}
+setTimeout(()=>box.classList.add("show"),300);
+
+/* ================= HIDE CURSOR WHEN IDLE ================= */
+let idleTimer;
+function wakeCursor(){document.body.classList.remove("idle");clearTimeout(idleTimer);
+  idleTimer=setTimeout(()=>document.body.classList.add("idle"),CURSOR_HIDE_SECONDS*1000);}
+addEventListener("mousemove",wakeCursor);addEventListener("mousedown",wakeCursor);wakeCursor();
+
+/* ================= FULLSCREEN ON CLICK (+ second monitor) ================= */
+async function goFullscreen(){
+  if(document.fullscreenElement) return;
+  const el=document.documentElement;
+  try{
+    const opts={};
+    if(PREFER_SECOND_SCREEN && window.getScreenDetails){       // Chrome/Edge: choose the other monitor
+      const d=await window.getScreenDetails();
+      opts.screen=d.screens.find(x=>x!==d.currentScreen)||d.currentScreen;
+    }
+    await el.requestFullscreen(opts);                           // otherwise: the monitor the window is on
+  }catch(e){ try{await el.requestFullscreen();}catch(_){} }
+}
+if(CLICK_FULLSCREEN) document.addEventListener("click",goFullscreen);
+
+/* ================= KEEP SCREEN AWAKE =================
+   1) Screen Wake Lock API (needs https, e.g. GitHub Pages).
+   2) Fallback: a tiny invisible playing video. */
+let fallbackStarted=false;
+function startFallback(){
+  if(fallbackStarted) return; fallbackStarted=true;
+  try{
+    const c=document.createElement("canvas");c.width=c.height=16;
+    const g=c.getContext("2d");setInterval(()=>{g.fillStyle="#000";g.fillRect(0,0,16,16);g.fillStyle="#010101";g.fillRect(0,0,1,1);},1000);
+    const v=document.createElement("video");v.muted=true;v.playsInline=true;v.srcObject=c.captureStream(1);
+    v.style.cssText="position:fixed;width:1px;height:1px;opacity:.01;pointer-events:none";
+    document.body.appendChild(v);v.play().catch(()=>{});
+    addEventListener("click",()=>v.play().catch(()=>{}));
+  }catch(e){}
+}
+async function keepAwake(){
+  try{ if("wakeLock" in navigator){ await navigator.wakeLock.request("screen"); } else startFallback(); }
+  catch(e){startFallback();}
+}
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")keepAwake();});
+keepAwake();
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
