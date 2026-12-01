@@ -14,10 +14,6 @@
          opacity:0;transition:opacity 3s ease-in, transform 20s ease-in-out;}
   #clockbox.show{opacity:1}
   #clock{width:100%;height:min(17vh,12vw);display:block;opacity:var(--op,.92)}  /* only the clock dims at night */
-  /* Date under the clock: always clearly visible (day and night). Edit size/colour here. */
-  #date{display:block;width:max-content;margin-left:50%;transform:translateX(-50%);color:#fff;font:500 min(2.9vh,2.1vw) "Segoe UI",Helvetica,Arial,sans-serif;letter-spacing:.1em;
-        margin-top:1.2vh;padding:.5vh 1.1vh;border-radius:2vh;background:rgba(0,0,0,.28);white-space:nowrap;
-        text-transform:uppercase;text-shadow:0 0 4px rgba(0,0,0,.9),0 1px 10px rgba(0,0,0,.7)}
 </style>
 </head>
 <body>
@@ -29,12 +25,17 @@
   <svg id="clock" viewBox="-100 -100 200 200">
     <circle r="94" fill="rgba(0,0,0,.18)" stroke="#fff" stroke-width="3"/>
     <g id="ticks" stroke="#fff"></g>
+    <g id="dg" fill="#fff" font-family="Segoe UI,Helvetica,Arial,sans-serif" text-anchor="middle" style="paint-order:stroke" stroke="rgba(0,0,0,.35)" stroke-width="2.5">
+      <defs><path id="darc" d="M -56 0 A 56 56 0 0 0 56 0"/></defs>
+      <rect id="dwin" x="28" y="-12" width="58" height="24" rx="5" fill="rgba(0,0,0,.35)" stroke="rgba(255,255,255,.7)" stroke-width="1.5" style="display:none"/>
+      <text id="dt1" style="display:none"></text><text id="dt2" style="display:none"></text>
+      <text id="dtp" style="display:none"><textPath href="#darc" startOffset="50%"></textPath></text>
+    </g>
     <line id="hh" stroke="#fff" stroke-width="6" stroke-linecap="round" y2="-48"/>
     <line id="mh" stroke="#fff" stroke-width="4" stroke-linecap="round" y2="-70"/>
     <line id="sh" stroke="#ff6b5a" stroke-width="2" stroke-linecap="round" y2="-78" y1="12"/>
     <circle r="5" fill="#fff"/>
   </svg>
-  <div id="date"></div>
 </div>
 
 <script>
@@ -45,6 +46,7 @@ const TZ  = null;                     // null = use THIS computer's clock and ti
 const WAVE_CALMNESS = 1.0;            // used when no weather data: 0.5 = more wavy, 1.5 = calmer
 const USE_LIVE_WEATHER = true;        // waves + clouds + fog follow real weather (Open-Meteo, free, no key)
 const WEATHER_REFRESH_MINUTES = 30;
+const DATE_STYLE = "D";               // date inside the clock: "D" two lines under the center, "A" window at 3 o'clock, "B" arc along the bottom, "C" one line above the center
 const SHOW_DATE = true;               // small date under the clock
 const CLICK_FULLSCREEN = true;        // one click anywhere = fullscreen (Esc leaves, built into the browser)
 const PREFER_SECOND_SCREEN = false;   // true = fullscreen on the other monitor (Chrome/Edge ask permission once)
@@ -666,7 +668,7 @@ function startLoop(){ if(!running){running=true;requestAnimationFrame(frame);} }
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)startLoop();});
 
 /* ================= ANALOG CLOCK + DATE ================= */
-const box=document.getElementById("clockbox"), dateEl=document.getElementById("date");
+const box=document.getElementById("clockbox");
 const ticks=document.getElementById("ticks");
 for(let i=0;i<60;i++){const l=document.createElementNS("http://www.w3.org/2000/svg","line");
   const big=i%5===0;l.setAttribute("y1",-84);l.setAttribute("y2",big?-72:-78);
@@ -679,9 +681,19 @@ function drawClock(p,dayAmt,nowMs){
   document.getElementById("mh").setAttribute("transform","rotate("+((m+s/60)*6)+")");
   document.getElementById("sh").setAttribute("transform","rotate("+(s*6)+")");
   if(SHOW_DATE){
-    const txt=new Date(Date.UTC(p.year,p.month-1,p.day,12)).toLocaleDateString(undefined,{timeZone:"UTC",weekday:"short",day:"numeric",month:"short"});
-    if(txt!==lastDate){lastDate=txt;dateEl.textContent=txt;}
-  } else dateEl.style.display="none";
+    const d0=new Date(Date.UTC(p.year,p.month-1,p.day,12)), f=o=>d0.toLocaleDateString(undefined,Object.assign({timeZone:"UTC"},o)).toUpperCase();
+    const wd=f({weekday:"short"}), dd=f({day:"numeric"}), mo=f({month:"short"}), k=wd+dd+mo;
+    if(k!==lastDate){lastDate=k;
+      const $=id=>document.getElementById(id), sh=(e,on)=>e.style.display=on?"":"none";
+      const t1=$("dt1"),t2=$("dt2"),tp=$("dtp"),win=$("dwin");
+      sh(t1,0);sh(t2,0);sh(tp,0);sh(win,0);
+      const put=(e,x,y,size,txt,ls)=>{e.setAttribute("x",x);e.setAttribute("y",y);e.setAttribute("font-size",size);e.setAttribute("letter-spacing",ls||0);e.textContent=txt;sh(e,1);};
+      if(DATE_STYLE==="A"){sh(win,1);put(t1,57,5,14,wd.slice(0,3)+" "+dd,.5);}
+      else if(DATE_STYLE==="B"){tp.setAttribute("font-size",13);tp.setAttribute("letter-spacing",2);tp.firstChild.textContent=wd+" "+dd+" "+mo;sh(tp,1);}
+      else if(DATE_STYLE==="C"){put(t1,0,-24,12,wd+" "+dd+" "+mo,2);}
+      else {put(t1,0,28,11,wd,4);put(t2,0,52,24,dd,0);}
+    }
+  }
   // burn-in protection: dimmer at night, and a small position shift every few minutes
   box.style.setProperty("--op",CLOCK_OPACITY_NIGHT+(CLOCK_OPACITY_DAY-CLOCK_OPACITY_NIGHT)*dayAmt);
   const slot=Math.floor(Date.now()/(CLOCK_SHIFT_MINUTES*60000));
