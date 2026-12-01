@@ -7,7 +7,7 @@
   /* ===== STYLE: edit colors/sizes here ===== */
   html,body{margin:0;height:100%;overflow:hidden;background:#000}
   body.idle{cursor:none}                       /* hides mouse when idle */
-  #sea,#fx{position:fixed;inset:0;width:100%;height:100%;display:block;pointer-events:none}
+  #sea,#fx{position:fixed;top:0;left:0;right:0;bottom:0;width:100%;height:100%;display:block;pointer-events:none}
   #sea{pointer-events:auto}
   /* Clock + date box. Size scales with the screen (1080p, 4K, ultrawide) */
   #clockbox{position:fixed;top:3vh;right:3vw;width:min(17vh,12vw);text-align:center;
@@ -15,7 +15,7 @@
   #clockbox.show{opacity:1}
   #clock{width:100%;height:min(17vh,12vw);display:block;opacity:var(--op,.92)}  /* only the clock dims at night */
   /* Date under the clock: always clearly visible (day and night). Edit size/colour here. */
-  #date{display:inline-block;color:#fff;font:500 min(2.9vh,2.1vw) "Segoe UI",Helvetica,Arial,sans-serif;letter-spacing:.1em;
+  #date{display:block;width:max-content;margin-left:50%;transform:translateX(-50%);color:#fff;font:500 min(2.9vh,2.1vw) "Segoe UI",Helvetica,Arial,sans-serif;letter-spacing:.1em;
         margin-top:1.2vh;padding:.5vh 1.1vh;border-radius:2vh;background:rgba(0,0,0,.28);white-space:nowrap;
         text-transform:uppercase;text-shadow:0 0 4px rgba(0,0,0,.9),0 1px 10px rgba(0,0,0,.7)}
 </style>
@@ -59,31 +59,38 @@ const CAMERA_BREATH_SECONDS = 16;     // one slow "breath" of the camera
 const CLOCK_SHIFT_MINUTES = 3;        // clock moves slightly this often (burn-in protection)
 const CLOCK_SHIFT_PIXELS = 18;        // how far it moves
 const CLOCK_OPACITY_DAY = 0.92, CLOCK_OPACITY_NIGHT = 0.6;
-const MAX_RENDER_PIXELS = 3.0e6;      // sea is rendered at most this many pixels, then scaled up
+const SCREENSAVER_MODE = false;       // true in screensaver.html: no fullscreen click, no wake lock, no cursor logic
+/* --- performance (the page adapts itself: if frames are slow it lowers the sea resolution) --- */
+const TARGET_FPS = 30;                // 30 = smooth and light. Use 60 on a strong computer.
+const BATTERY_FPS = 20;               // lower frame rate while a laptop runs on battery (Chrome/Edge only; Safari has no battery info)
+const MAX_RENDER_PIXELS = 1.4e6;      // sea is rendered at most this many pixels, then scaled up
+const DPR_CAP = 1;                    // never render more than 1 pixel per CSS pixel (Retina screens are 4x heavier)
+const MIN_QUALITY = 0.25;             // lowest resolution scale the auto-adjust may reach (1 = full)
+const WILDLIFE = true;                // rare passing sea life: dolphins, fish, orca tail, whale with spout (true/false)
+const WILDLIFE_MINUTES = 6;           // one chance of an event every this many minutes (about 65% of chances happen)
 const BIRDS_AND_SHIPS = true;         // occasional bird flock or ship on the horizon
 /* testing helpers (leave null for normal use) */
 const DEBUG_HOUR = null;              // e.g. 6.5 to test 06:30
 const DEBUG_DATE = null;              // e.g. "2026-12-14" to test a date
 const DEBUG_WEATHER = null;           // e.g. {cloud:80, wind:35, wave:1.8, fog:false}
-const DEBUG_METEORS = false;          // force meteors now
+const DEBUG_METEORS = false;
+const DEBUG_WILDLIFE = null;          // e.g. {type:"whale", t:2.5} freezes that animal at 2.5 s. Types: dolphins, fish, orca, whale          // force meteors now
 
 /* ================= TIME ================= */
+const FMT=new Intl.DateTimeFormat("en-GB",{timeZone:TZ||undefined,hour12:false,year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric"});
+const parts=(d)=>FMT.formatToParts(d).reduce((a,x)=>(a[x.type]=+x.value,a),{});
 function israelNow(){   // (name kept) = the clock in use: this computer, or TZ above
-  const d = DEBUG_DATE ? new Date(DEBUG_DATE+"T12:00:00Z") : new Date();
-  const fmt=(o)=>new Intl.DateTimeFormat("en-GB",Object.assign({timeZone:TZ||undefined,hour12:false},o))
-    .formatToParts(d).reduce((a,x)=>(a[x.type]=+x.value,a),{});
-  const p=fmt({year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric"});
-  if(DEBUG_DATE){const q=new Intl.DateTimeFormat("en-GB",{timeZone:TZ||undefined,hour12:false,hour:"numeric",minute:"numeric",second:"numeric"})
-    .formatToParts(new Date()).reduce((a,x)=>(a[x.type]=+x.value,a),{});p.hour=q.hour;p.minute=q.minute;p.second=q.second;}
-  return p;
+  if(!DEBUG_DATE) return parts(new Date());
+  const p=parts(new Date(DEBUG_DATE+"T12:00:00Z")), q=parts(new Date());
+  p.hour=q.hour;p.minute=q.minute;p.second=q.second;return p;
 }
-function clockOffsetHours(){ // UTC offset (hours) of the clock being used
+let offCache=null,offAt=0;
+function clockOffsetHours(){ // UTC offset (hours) of the clock being used (cached for a minute)
   if(!TZ) return -new Date().getTimezoneOffset()/60;
-  const n=new Date();
-  const q=new Intl.DateTimeFormat("en-GB",{timeZone:TZ,hour12:false,year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric"})
-    .formatToParts(n).reduce((a,x)=>(a[x.type]=+x.value,a),{});
+  const n=Date.now(); if(offCache!==null&&n-offAt<60000) return offCache;
+  const q=parts(new Date(n));
   const asUTC=Date.UTC(q.year,q.month-1,q.day,q.hour%24,q.minute,q.second);
-  return Math.round((asUTC-Math.floor(n.getTime()/1000)*1000)/3600000);
+  offCache=Math.round((asUTC-Math.floor(n/1000)*1000)/3600000);offAt=n;return offCache;
 }
 const smooth=(a,b,x)=>{x=Math.min(Math.max((x-a)/(b-a),0),1);return x*x*(3-2*x);};
 const RAD=Math.PI/180;
@@ -162,33 +169,34 @@ if(DEBUG_WEATHER){Object.assign(weather,{cloud:(DEBUG_WEATHER.cloud||0)/100});}
 
 /* ================= WEBGL OCEAN ================= */
 const cv=document.getElementById("sea");
-const gl=cv.getContext("webgl");
+const gl=cv.getContext("webgl",{antialias:false,alpha:false,depth:false,stencil:false,powerPreference:"high-performance"})||cv.getContext("experimental-webgl");
 const vs="attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}";
 const fs=`
 precision highp float;
 uniform vec2 R; uniform float T,CALM,DAY,WARM,STAR,PHASE,HZ,ZOOM,SWAY,CLOUD,GLARE,MIST,SUNV,MOONV;
 uniform vec3 LS,LM; /* LS = sun direction, LM = moon direction */
+float gH;           /* wave height at the current pixel (reused, saves work) */
 float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
 float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
   return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
-float fbm(vec2 p){float a=.5,s=0.;for(int i=0;i<5;i++){s+=a*noise(p);p=p*2.03+7.1;a*=.5;}return s;}
-float H(vec2 p){                                     /* wave height */
+float fbm3(vec2 p){float s=.5*noise(p);p=p*2.03+7.1;s+=.25*noise(p);p=p*2.03+7.1;s+=.125*noise(p);return s*1.14;}
+/* wave height. "near" = 1 close to the camera (adds fine ripples), 0 far away (skips them: cheaper) */
+float H(vec2 p,float near){
   float t=T*.35;
-  float h=0.;
-  h+=sin(dot(p,vec2(.8,.6))*.7+t*1.1)*.5;
-  h+=sin(dot(p,vec2(-.5,.85))*1.3+t*1.4)*.25;
-  h+=fbm(p*.9+vec2(t*.4,t*.25))*.7;
-  h+=fbm(p*2.8-vec2(t*.5,-t*.3))*.25;
-  h+=fbm(p*7.0+vec2(t*.8,t*.6))*.07;
+  float h=sin(dot(p,vec2(.8,.6))*.7+t*1.1)*.5+sin(dot(p,vec2(-.5,.85))*1.3+t*1.4)*.25;
+  h+=fbm3(p*.9+vec2(t*.4,t*.25))*.7;
+  h+=fbm3(p*2.8-vec2(t*.5,-t*.3))*.25;
+  if(near>.01) h+=noise(p*7.0+vec2(t*.8,t*.6))*.1*near;
   return h/CALM;
 }
-vec3 N(vec2 p,float dist){
-  float e=.03+dist*.004; float h=H(p);
+vec3 N(vec2 p,float dist,float near){
+  float e=.03+dist*.004; float h=H(p,near); gH=h;
   float s=.18/(1.+dist*.03);
-  return normalize(vec3((h-H(p+vec2(e,0.)))*s/e,1.,(h-H(p+vec2(0.,e)))*s/e));
+  return normalize(vec3((h-H(p+vec2(e,0.),near))*s/e,1.,(h-H(p+vec2(0.,e),near))*s/e));
 }
 float moonIllum(){return (1.-cos(6.2831853*PHASE))*.5;}   /* 0..1 lit fraction */
 
+/* bodies = 1: full sky (clouds, stars, sun, moon). bodies = 0: cheap plain sky colour (used for haze) */
 vec3 skyCol(vec3 d,float bodies){
   float up=clamp(d.y,0.,1.);
   vec3 dayTop=vec3(.12,.36,.78), dayHor=vec3(.70,.82,.92);
@@ -203,42 +211,49 @@ vec3 skyCol(vec3 d,float bodies){
   float pinkB=smoothstep(.02,.18,up)*(1.-smoothstep(.18,.7,up));
   c=mix(c,vec3(.85,.38,.55),WARM*pinkB*side*.55);
   c=mix(c,vec3(.35,.25,.55),WARM*smoothstep(.3,.8,up)*.25);
+  if(bodies<.5) return c;
   /* clouds (amount follows real weather), drifting slowly, warm-lit at sunrise/sunset */
   vec2 cp=d.xz/(d.y+.25)*1.2+vec2(T*.010,T*.002);
-  float cn=fbm(cp*1.5);
-  float cl=smoothstep(.62-.40*CLOUD,.90-.40*CLOUD,cn);
+  float cl=smoothstep(.62-.40*CLOUD,.90-.40*CLOUD,fbm3(cp*1.5));
   vec3 cc=mix(vec3(.05,.06,.1),vec3(1.),DAY)*(.7+.3*up);
   cc=mix(cc,vec3(1.,.62,.4),WARM*.7);
-  cc=mix(cc,cc*.55,CLOUD*.6);                              /* heavier, greyer when overcast */
+  cc=mix(cc,cc*.55,CLOUD*.6);
   c=mix(c,cc,cl*(.4+.5*CLOUD)*smoothstep(0.,.2,d.y));
   c=mix(c,vec3(dot(c,vec3(.33))),CLOUD*.4);
   /* faint procedural stars as a background; real bright stars are drawn on the overlay */
-  vec2 sp=floor(d.xz/(d.y+.3)*300.);
-  float sh=hash(sp);
-  float st=step(.9972,sh)*STAR*smoothstep(.05,.3,d.y)*(.75+.25*sin(T*2.+sh*60.))*(1.-CLOUD*.7);
-  c+=st*.55*(1.-cl*.8);
-  /* sun: bigger near the horizon, with glare around noon */
-  float cs=clamp(dot(d,LS),-1.,1.), angS=acos(cs);
-  float rs=.0145*(1.+.55*(1.-smoothstep(0.,.2,LS.y)));
-  vec3 sc=mix(vec3(1.,.92,.75),vec3(1.,.5,.2),WARM);
-  c+=sc*(smoothstep(rs*1.08,rs*.92,angS)*3.+pow(max(cs,0.),200.)*.8+pow(max(cs,0.),12.)*.25
-        +GLARE*(pow(max(cs,0.),5.)*.12+pow(max(cs,0.),60.)*.3))*SUNV*bodies*(1.-CLOUD*.5);
-  /* moon: real phase, bigger and orange when low */
-  float lowM=1.-smoothstep(0.,.25,LM.y);
-  float rM=.021*(1.+1.1*lowM);
-  vec3 rgt=normalize(cross(vec3(0.,1.,0.),LM)), upv=cross(LM,rgt);
-  vec2 q=vec2(dot(d,rgt),dot(d,upv))/rM;
-  float r2=dot(q,q), fadeM=MOONV*bodies*(1.-DAY*.8)*(1.-CLOUD*.5);
-  float ph=6.2831853*PHASE, illum=moonIllum();
-  if(r2<1.&&dot(d,LM)>0.){
-    vec3 nn=vec3(q.x,q.y,sqrt(1.-r2));
-    float lit=smoothstep(-.02,.06,dot(nn,vec3(-sin(ph),0.,-cos(ph))));
-    float tex=.75+.25*fbm(q*4.+3.);
-    vec3 mc=mix(vec3(.92,.93,.88),vec3(1.,.72,.45),lowM*.7)*tex;
-    vec3 mcol=mix(c+vec3(.015,.02,.03)*tex,mc,lit);        /* dark side see-through (earthshine) */
-    c=mix(c,mcol,smoothstep(1.,.93,sqrt(r2))*fadeM);
+  if(STAR>.02){
+    vec2 sp=floor(d.xz/(d.y+.3)*300.);
+    float sh=hash(sp);
+    float st=step(.9972,sh)*STAR*smoothstep(.05,.3,d.y)*(.75+.25*sin(T*2.+sh*60.))*(1.-CLOUD*.7);
+    c+=st*.55*(1.-cl*.8);
   }
-  c+=vec3(.4,.5,.7)*pow(max(dot(d,LM),0.),120.)*.28*illum*fadeM;
+  /* sun: bigger near the horizon, with glare around noon */
+  if(SUNV>.01){
+    float cs=clamp(dot(d,LS),-1.,1.), angS=acos(cs);
+    float rs=.0145*(1.+.55*(1.-smoothstep(0.,.2,LS.y)));
+    vec3 sc=mix(vec3(1.,.92,.75),vec3(1.,.5,.2),WARM);
+    c+=sc*(smoothstep(rs*1.08,rs*.92,angS)*3.+pow(max(cs,0.),200.)*.8+pow(max(cs,0.),12.)*.25
+          +GLARE*(pow(max(cs,0.),5.)*.12+pow(max(cs,0.),60.)*.3))*SUNV*(1.-CLOUD*.5);
+  }
+  /* moon: real phase, bigger and orange when low */
+  float fadeM=MOONV*(1.-DAY*.8)*(1.-CLOUD*.5);
+  if(fadeM>.01){
+    float lowM=1.-smoothstep(0.,.25,LM.y);
+    float rM=.021*(1.+1.1*lowM);
+    vec3 rgt=normalize(cross(vec3(0.,1.,0.),LM)), upv=cross(LM,rgt);
+    vec2 q=vec2(dot(d,rgt),dot(d,upv))/rM;
+    float r2=dot(q,q);
+    float ph=6.2831853*PHASE;
+    if(r2<1.&&dot(d,LM)>0.){
+      vec3 nn=vec3(q.x,q.y,sqrt(1.-r2));
+      float lit=smoothstep(-.02,.06,dot(nn,vec3(-sin(ph),0.,-cos(ph))));
+      float tex=.75+.25*fbm3(q*4.+3.);
+      vec3 mc=mix(vec3(.92,.93,.88),vec3(1.,.72,.45),lowM*.7)*tex;
+      vec3 mcol=mix(c+vec3(.015,.02,.03)*tex,mc,lit);        /* dark side see-through (earthshine) */
+      c=mix(c,mcol,smoothstep(1.,.93,sqrt(r2))*fadeM);
+    }
+    c+=vec3(.4,.5,.7)*pow(max(dot(d,LM),0.),120.)*.28*moonIllum()*fadeM;
+  }
   return c;
 }
 void main(){
@@ -251,7 +266,8 @@ void main(){
     float dist=(-ro.y)/rd.y;
     vec3 hp=ro+rd*dist;
     vec2 wp=hp.xz*.5;
-    vec3 n=N(wp,dist*.2);
+    float near=1.-smoothstep(8.,24.,dist);
+    vec3 n=N(wp,dist*.2,near);
     n=normalize(mix(vec3(0.,1.,0.),n,1./(1.+dist*.01)));
     float fres=.02+.98*pow(1.-max(dot(n,-rd),0.),5.);
     vec3 rf=reflect(rd,n); rf.y=abs(rf.y);
@@ -259,35 +275,40 @@ void main(){
     vec3 deep=mix(vec3(.0,.01,.03),vec3(.0,.17,.24),DAY);
     vec3 shallow=mix(vec3(.0,.02,.05),vec3(.03,.38,.40),DAY);
     deep=mix(deep,deep*vec3(.8,.9,.9)+.02,CLOUD*.5);
-    float h=H(wp);
+    float h=gH;
     vec3 water=mix(deep,shallow,clamp(h*.5+.35,0.,1.)*.8);
     col=mix(water,refl,clamp(fres,0.,1.));
-    float glit=smoothstep(.45,.9,fbm(wp*14.+T*.8));
     float noC=1.-CLOUD*.6;
+    vec2 rdf=normalize(vec2(rd.x,rd.z));
     /* sun glitter + path of light */
-    vec3 lcS=mix(vec3(1.,.85,.6),vec3(1.,.5,.25),WARM);
-    vec3 hvS=normalize(LS-rd);
-    col+=lcS*pow(max(dot(n,hvS),0.),900.)*6.*(.4+glit)*SUNV*noC*(1.+GLARE*.5);
-    float pathS=pow(max(dot(normalize(vec3(rd.x,0.,rd.z)),normalize(vec3(LS.x,0.,LS.z))),0.),60.);
-    col+=lcS*pathS*.22*(.5+fbm(wp*3.+T*.2))*SUNV*noC;
+    if(SUNV>.01){
+      vec3 lcS=mix(vec3(1.,.85,.6),vec3(1.,.5,.25),WARM);
+      float glit=smoothstep(.45,.9,fbm3(wp*14.+T*.8));
+      col+=lcS*pow(max(dot(n,normalize(LS-rd)),0.),900.)*6.*(.4+glit)*SUNV*noC*(1.+GLARE*.5);
+      float pathS=pow(max(dot(rdf,normalize(LS.xz)),0.),60.);
+      col+=lcS*pathS*.22*(.5+noise(wp*3.+T*.2))*SUNV*noC;
+    }
     /* moon glitter + path */
-    vec3 lcM=mix(vec3(.7,.8,1.),vec3(1.,.8,.6),1.-smoothstep(0.,.25,LM.y));
-    vec3 hvM=normalize(LM-rd);
-    col+=lcM*pow(max(dot(n,hvM),0.),1200.)*2.*(.4+glit)*moonLight*noC;
-    float pathM=pow(max(dot(normalize(vec3(rd.x,0.,rd.z)),normalize(vec3(LM.x,0.,LM.z))),0.),60.);
-    col+=lcM*pathM*.08*(.5+fbm(wp*3.+T*.2))*moonLight*noC;
+    if(moonLight>.01){
+      vec3 lcM=mix(vec3(.7,.8,1.),vec3(1.,.8,.6),1.-smoothstep(0.,.25,LM.y));
+      float glit=smoothstep(.45,.9,fbm3(wp*14.+T*.8));
+      col+=lcM*pow(max(dot(n,normalize(LM-rd)),0.),1200.)*2.*(.4+glit)*moonLight*noC;
+      float pathM=pow(max(dot(rdf,normalize(LM.xz)),0.),60.);
+      col+=lcM*pathM*.08*(.5+noise(wp*3.+T*.2))*moonLight*noC;
+    }
     float foam=smoothstep(.9,1.15,h*CALM)*.25;
     col+=vec3(foam)*mix(.2,1.,DAY);
     float fog=exp(-dist*(.012+MIST*.03));
-    vec2 nf=normalize(vec2(rd.x,rd.z));
-    col=mix(skyCol(vec3(nf.x,.0,nf.y),0.)*.95,col,fog);
+    col=mix(skyCol(vec3(rdf.x,.0,rdf.y),0.)*.95,col,fog);
   } else {
     col=skyCol(normalize(vec3(rd.x,max(rd.y,0.),rd.z)),1.);
   }
   /* morning mist: pale, slowly moving haze hugging the horizon */
-  float mband=exp(-abs(rd.y)*7.)*(.65+.35*fbm(vec2(uv.x*2.+T*.02,uv.y*4.)));
-  vec3 mcl=mix(vec3(.30,.33,.40),vec3(.86,.80,.78),DAY)+vec3(.15,.05,0.)*WARM;
-  col=mix(col,mcl,clamp(MIST*mband*.8+MIST*.12,0.,.9));
+  if(MIST>.01){
+    float mband=exp(-abs(rd.y)*7.)*(.65+.35*noise(vec2(uv.x*2.+T*.02,uv.y*4.)));
+    vec3 mcl=mix(vec3(.30,.33,.40),vec3(.86,.80,.78),DAY)+vec3(.15,.05,0.)*WARM;
+    col=mix(col,mcl,clamp(MIST*mband*.8+MIST*.12,0.,.9));
+  }
   col=1.-exp(-col*1.25);
   col=pow(col,vec3(.9));
   col*=1.-.25*dot(uv*.5,uv*.5);
@@ -303,15 +324,29 @@ gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_
 const loc=gl.getAttribLocation(pr,"p");gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
 const U=n=>gl.getUniformLocation(pr,n);
 
-const fx=document.getElementById("fx"), fc=fx.getContext("2d");
+const fx=document.getElementById("fx");
+let fc=fx.getContext("2d");
+let quality=0.5;                        // auto-adjusted resolution scale (see adaptQuality)
 function resize(){
-  // Render size: native resolution, capped to MAX_RENDER_PIXELS (so 4K stays smooth)
-  const w=innerWidth*(devicePixelRatio||1), h=innerHeight*(devicePixelRatio||1);
-  const k=Math.min(1,Math.sqrt(MAX_RENDER_PIXELS/(w*h)));
-  cv.width=Math.round(w*k); cv.height=Math.round(h*k);
-  gl.viewport(0,0,cv.width,cv.height);
-  fx.width=innerWidth; fx.height=innerHeight;
+  // Render size: at most DPR_CAP pixels per CSS pixel, capped to MAX_RENDER_PIXELS, times the auto quality
+  const d=Math.min(devicePixelRatio||1,DPR_CAP), w=innerWidth*d, h=innerHeight*d;
+  const k=Math.min(1,Math.sqrt(MAX_RENDER_PIXELS/(w*h)))*quality;
+  const cw=Math.max(160,Math.round(w*k)), ch=Math.max(90,Math.round(h*k));
+  if(cv.width!==cw||cv.height!==ch){cv.width=cw;cv.height=ch;gl.viewport(0,0,cw,ch);}
+  if(fx.width!==innerWidth||fx.height!==innerHeight){fx.width=innerWidth;fx.height=innerHeight;starLayer.width=innerWidth;starLayer.height=innerHeight;starAt=0;}
 }
+/* Measures real frame rate every ~1.5s. Too slow -> lower sea resolution; comfortably fast -> raise it slowly. */
+let fpsFrames=0,fpsT0=0,goodWindows=0;
+function adaptQuality(now){
+  fpsFrames++;
+  if(!fpsT0){fpsT0=now;return;}
+  if(now-fpsT0<1500) return;
+  const fps=fpsFrames*1000/(now-fpsT0); fpsFrames=0;fpsT0=now;
+  if(fps<fpsTarget*0.88 && quality>MIN_QUALITY){quality=Math.max(MIN_QUALITY,quality*0.85);goodWindows=0;resize();}
+  else if(fps>=fpsTarget*0.97){ if(++goodWindows>=4 && quality<1){quality=Math.min(1,quality*1.1);goodWindows=0;resize();} }
+  else goodWindows=0;
+}
+const starLayer=document.createElement("canvas"); let starAt=0;   // stars are drawn into this layer twice a second
 addEventListener("resize",resize);resize();
 
 /* ================= REAL STARS & PLANETS =================
@@ -466,18 +501,130 @@ function drawFx(nowMs,horizonY,dayAmt){
   }
 }
 
+/* ================= SEA LIFE (rare, simple shapes, only drawn while an event is active) =================
+   Every WILDLIFE_MINUTES there is a chance of one event: dolphins jumping, a school of leaping fish,
+   an orca tail slap, or a whale surfacing with a water spout. Costs nothing the rest of the time. */
+function sSmooth(a,b,x){return smooth(a,b,x);}
+function lerpC(a,b,t){return Math.round(a+(b-a)*t);}
+function splash(x,y,k,age,a){                 // ripple + droplets; age in seconds 0..1
+  if(age<0||age>1) return;
+  const f=age, rx=(6+70*f)*k;
+  fc.strokeStyle="rgba(255,255,255,"+(.55*(1-f)*a)+")";fc.lineWidth=1.5*k;
+  fc.beginPath();fc.ellipse(x,y,rx,rx*.2,0,0,7);fc.stroke();
+  fc.fillStyle="rgba(255,255,255,"+(.8*(1-f)*a)+")";
+  for(let i=0;i<7;i++){const ang=(i/7)*Math.PI+0.2, v=(38+(i%3)*14)*k;
+    const px=x+Math.cos(ang)*v*f*1.2*(i%2?1:-1), py=y-(Math.sin(ang)*v*f-70*k*f*f);
+    fc.beginPath();fc.arc(px,py,(1.6-f)*1.4*k,0,7);fc.fill();}
+}
+function bodyColor(day){return "rgb("+lerpC(18,34,day)+","+lerpC(24,52,day)+","+lerpC(34,68,day)+")";}
+function drawDolphin(x,y,vx,vy,L,day){
+  fc.save();fc.translate(x,y);
+  const dir=vx<0?-1:1; fc.scale(dir,1); fc.rotate(Math.atan2(vy,Math.abs(vx)));
+  const g=fc.createLinearGradient(0,-.12*L,0,.1*L);g.addColorStop(0,bodyColor(day));g.addColorStop(.7,bodyColor(day));g.addColorStop(1,"rgb(150,165,175)");
+  fc.fillStyle=g;fc.beginPath();
+  fc.moveTo(.55*L,.02*L);fc.quadraticCurveTo(.35*L,-.12*L,0,-.11*L);fc.quadraticCurveTo(-.35*L,-.07*L,-.5*L,0);
+  fc.quadraticCurveTo(-.35*L,.07*L,0,.1*L);fc.quadraticCurveTo(.3*L,.1*L,.55*L,.02*L);fc.fill();
+  fc.fillStyle=bodyColor(day);fc.beginPath();                            // dorsal fin
+  fc.moveTo(.0,-.1*L);fc.lineTo(-.13*L,-.22*L);fc.lineTo(-.15*L,-.08*L);fc.fill();
+  fc.beginPath();fc.moveTo(-.48*L,0);fc.lineTo(-.64*L,-.1*L);fc.lineTo(-.6*L,0);fc.lineTo(-.64*L,.1*L);fc.fill(); // tail
+  fc.restore();
+}
+function drawFluke(cx,topY,w,waterY,day,tilt){      // tail fin on a stalk, only the part above the water shows
+  fc.save();fc.beginPath();fc.rect(cx-w*2,topY-w*2,w*4,waterY-(topY-w*2));fc.clip();
+  fc.fillStyle=bodyColor(day);
+  fc.beginPath();fc.moveTo(cx-.12*w,topY+.1*w);fc.lineTo(cx-.22*w,waterY+w*.6);fc.lineTo(cx+.22*w,waterY+w*.6);fc.lineTo(cx+.12*w,topY+.1*w);fc.fill();   // stalk
+  fc.translate(cx,topY);fc.rotate(tilt||0);
+  fc.beginPath();fc.moveTo(0,.14*w);
+  fc.quadraticCurveTo(-.45*w,.02*w,-w,-.28*w);fc.quadraticCurveTo(-.55*w,.12*w,0,.02*w);
+  fc.quadraticCurveTo(.55*w,.12*w,w,-.28*w);fc.quadraticCurveTo(.45*w,.02*w,0,.14*w);fc.fill();
+  fc.restore();
+}
+function drawWildlife(nowMs,horizonY,day){
+  if(!WILDLIFE||day<.08) return;
+  const W=fx.width,H=fx.height,u=H/1080, SLOT=WILDLIFE_MINUTES*60000, slot=Math.floor(nowMs/SLOT);
+  let type,tau,x0,yrel,dir;
+  if(DEBUG_WILDLIFE){type=DEBUG_WILDLIFE.type;tau=DEBUG_WILDLIFE.t;x0=W*.45;yrel=.17;dir=1;}
+  else{
+    if(slotRand(slot*3.1+5)>.65) return;                      // no event in this slot
+    const dur={dolphins:7,fish:4,orca:4.5,whale:9}, r=slotRand(slot*7.7+1);
+    type=r<.3?"dolphins":r<.55?"fish":r<.75?"orca":"whale";
+    tau=(nowMs-slot*SLOT)/1000-(40+slotRand(slot*2.3)*(WILDLIFE_MINUTES*60-100));   // start somewhere inside the slot
+    if(tau<0||tau>dur[type]) return;
+    x0=W*(.2+.6*slotRand(slot*5.9));yrel=.08+.2*slotRand(slot*9.1);dir=slotRand(slot*1.7)<.5?1:-1;
+  }
+  const k=(.7+yrel*3)*u, Y=horizonY+yrel*H, a=.6+.4*day;
+  fc.globalAlpha=a;
+  if(type==="dolphins"){
+    for(let i=0;i<3;i++){
+      const ti=tau-i*.5, uu=ti/1.15; if(uu<0||uu>2.3) continue;
+      const j=Math.floor(uu), f=uu-j, yi=Y+i*7*k, xs=x0+dir*(i*45*k+uu*150*k), hmax=58*k;
+      if(j<2){const h=hmax*4*f*(1-f);
+        drawDolphin(xs,yi-h,dir*150*k/1.15,-hmax*4*(1-2*f)/1.15,78*k,day);}
+      for(let b=0;b<3;b++){const age=(uu-b)*1.15; splash(x0+dir*(i*45*k+b*150*k),yi,k*.8,age/1.0,1);}
+    }
+  } else if(type==="fish"){
+    for(let i=0;i<14;i++){
+      const t0=slotRand(i*3.3+1)*2.6, ft=(tau-t0)/.55; if(ft<0||ft>1.5) continue;
+      const fx0=x0+(slotRand(i*5.1+2)-.5)*260*k, fy=Y+(slotRand(i*2.7+3)-.5)*30*k, h=20*k*4*ft*(1-ft), mv=dir*60*k;
+      if(ft<=1){
+        const vy=-20*k*4*(1-2*ft)/.55;
+        fc.save();fc.translate(fx0+mv*ft,fy-h);fc.scale(dir,1);fc.rotate(Math.atan2(vy,mv*dir/.55));
+        fc.fillStyle="rgb(205,218,226)";fc.beginPath();fc.ellipse(0,0,7*k,2.3*k,0,0,7);fc.fill();
+        fc.beginPath();fc.moveTo(-6*k,0);fc.lineTo(-11*k,-3*k);fc.lineTo(-11*k,3*k);fc.fill();fc.restore();
+      }
+      splash(fx0+mv*(ft>1?1:0),fy,k*.35,(ft-1)*.55+ (ft>1?0:-9),1);
+      if(ft<.25) splash(fx0,fy,k*.35,ft*.55*1.0,1);
+    }
+  } else if(type==="orca"){
+    const rise=sSmooth(0,1.3,tau)*(1-sSmooth(2.6,3.3,tau)), tilt=(tau>2.5?(tau-2.5)*1.2:0)*(tau<3.3?1:0);
+    if(tau<3.5) drawFluke(x0,Y-70*k*rise,56*k,Y,day,tilt);
+    splash(x0,Y,k*1.3,tau<1.4?tau/1.4*.5:(tau-3.0)/1.1,1);
+  } else if(type==="whale"){
+    const f=sSmooth(0,1.6,tau)*(1-sSmooth(4.2,5.6,tau)), ry=30*k, rx=125*k, bx=x0+dir*tau*9*k;
+    if(f>.01){
+      fc.save();fc.beginPath();fc.rect(0,0,W,Y);fc.clip();
+      fc.fillStyle=bodyColor(day);fc.beginPath();fc.ellipse(bx,Y+ry*(1-f),rx,ry,0,0,7);fc.fill();
+      fc.beginPath();fc.moveTo(bx-dir*55*k,Y+ry*(1-f)-ry*.95);fc.lineTo(bx-dir*75*k,Y+ry*(1-f)-ry*1.55);fc.lineTo(bx-dir*92*k,Y+ry*(1-f)-ry*.75);fc.fill();   // small dorsal fin
+      fc.restore();
+      splash(bx+dir*rx*.9,Y,k*1.6,tau*.6,1); splash(bx-dir*rx*.9,Y,k*1.4,tau*.6-.2,1);
+    }
+    // water spout: droplets thrown up from the blowhole between 1.2 s and about 3.5 s
+    const hx=bx+dir*65*k, hy=Y+ry*(1-f)-ry*.92;
+    fc.fillStyle="rgb(235,245,250)";
+    for(let i=0;i<28;i++){
+      const ag=(tau-1.2)-i*.045; if(ag<0||ag>1.5) continue;
+      const px=hx+dir*(12*k*ag)+(slotRand(i+9)-.5)*34*k*ag, py=hy-(250*k*ag-.5*330*k*ag*ag), al=(1-ag/1.5)*.65*a;
+      fc.globalAlpha=al;fc.beginPath();fc.arc(px,py,(2.2+3.5*ag)*k,0,7);fc.fill();
+    }
+    fc.globalAlpha=a;
+    const rt=sSmooth(5.2,6.4,tau)*(1-sSmooth(7.0,8.3,tau));     // diving: tail lifts, then sinks
+    if(rt>.01) drawFluke(bx+dir*20*k,Y-62*k*rt,70*k,Y,day,dir*.15*rt);
+  }
+  fc.globalAlpha=1;
+}
+
 /* ================= MAIN LOOP ================= */
-let lastMs=0;
-function frame(ms){
-  const dt=Math.min(.1,(ms-lastMs)/1000||0.016);lastMs=ms;
+let lastMs=0,lastDraw=0,running=false,cache={t:0};
+let fpsTarget=TARGET_FPS;               // current frame-rate cap (drops on battery)
+if(navigator.getBattery){navigator.getBattery().then(b=>{const f=()=>{fpsTarget=b.charging?TARGET_FPS:Math.min(TARGET_FPS,BATTERY_FPS);};f();b.addEventListener("chargingchange",f);}).catch(()=>{});}
+function refreshTime(nowMs){            // clock, sunrise/sunset and moon phase: recomputed only 4 times a second
+  if(nowMs-cache.t<250&&cache.p) return;
   const p=israelNow();
-  const hour=DEBUG_HOUR!==null?DEBUG_HOUR:(p.hour%24)+p.minute/60+p.second/3600;
-  const st=sunTimes(p.year,p.month,p.day), phase=moonPhase(p);
+  cache={t:nowMs,p:p,base:(p.hour%24)+p.minute/60+p.second/3600,st:sunTimes(p.year,p.month,p.day),phase:moonPhase(p)};
+}
+function frame(ms){
+  if(document.hidden){running=false;return;}                     // pause when the page is hidden
+  requestAnimationFrame(frame);
+  if(ms-lastDraw<1000/fpsTarget-3) return;                       // frame-rate limit
+  const dt=Math.min(.1,(ms-lastDraw)/1000||0.033);lastDraw=ms;
+  adaptQuality(ms);
+  const nowMs=Date.now();
+  refreshTime(nowMs);
+  const p=cache.p, st=cache.st, phase=cache.phase;
+  const hour=DEBUG_HOUR!==null?DEBUG_HOUR:cache.base+(nowMs-cache.t)/3.6e6;
   const s=skyState(hour,st,phase);
-  // weather eases toward the latest forecast (no sudden jumps)
   const k=Math.min(1,dt*.15);
   weather.cloud+=(wTarget.cloud-weather.cloud)*k;weather.calm+=(wTarget.calm-weather.calm)*k;weather.fog+=(wTarget.fog-weather.fog)*k;
-  // morning mist: early dawn (before to ~1.5h after sunrise), plus fog weather
   const mist=Math.min(1,smooth(st.rise-0.9,st.rise-0.1,hour)*(1-smooth(st.rise+0.3,st.rise+1.7,hour))*.9+weather.fog*.6);
   const t=ms/1000, ph=2*Math.PI*t/CAMERA_BREATH_SECONDS;
   const cam={HZ:.25+.010*Math.sin(ph)+.004*Math.sin(ph*.37), ZOOM:1.6+.025*Math.sin(ph*.8+1), SWAY:.012*Math.sin(ph*.5+2)};
@@ -499,18 +646,24 @@ function frame(ms){
   gl.uniform3f(U("LS"),s.sun.dir[0],s.sun.dir[1],s.sun.dir[2]);
   gl.uniform3f(U("LM"),s.moon.dir[0],s.moon.dir[1],s.moon.dir[2]);
   gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
-  // overlay: real stars, meteors, birds, ships
+  // overlay: real stars (cached layer), meteors, birds, ships
   fc.clearRect(0,0,fx.width,fx.height);
   const horizonY=fx.height*(1-cam.HZ)/2;
   if(SHOW_REAL_STARS&&s.star>.02){
-    const off=clockOffsetHours(), date=new Date(Date.UTC(p.year,p.month-1,p.day,0,0,0)+(hour-off)*3600000);
-    drawStars(date,cam,s.star,weather.cloud);
+    if(ms-starAt>500){                                            // redraw the star layer only twice a second
+      starAt=ms;const main=fc;fc=starLayer.getContext("2d");fc.clearRect(0,0,starLayer.width,starLayer.height);
+      const off=clockOffsetHours(), date=new Date(Date.UTC(p.year,p.month-1,p.day,0,0,0)+(hour-off)*3600000);
+      drawStars(date,cam,s.star,weather.cloud);fc=main;
+    }
+    fc.drawImage(starLayer,0,0);
   }
   updateMeteors(dt,p,s.star,weather.cloud);
-  drawFx(Date.now(),horizonY,s.dayAmt);
-  drawClock(p,s.dayAmt);
-  requestAnimationFrame(frame);
+  drawFx(nowMs,horizonY,s.dayAmt);
+  drawWildlife(nowMs,horizonY,s.dayAmt);
+  drawClock(p,s.dayAmt,nowMs);
 }
+function startLoop(){ if(!running){running=true;requestAnimationFrame(frame);} }
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)startLoop();});
 
 /* ================= ANALOG CLOCK + DATE ================= */
 const box=document.getElementById("clockbox"), dateEl=document.getElementById("date");
@@ -518,8 +671,9 @@ const ticks=document.getElementById("ticks");
 for(let i=0;i<60;i++){const l=document.createElementNS("http://www.w3.org/2000/svg","line");
   const big=i%5===0;l.setAttribute("y1",-84);l.setAttribute("y2",big?-72:-78);
   l.setAttribute("stroke-width",big?3:1);l.setAttribute("transform","rotate("+i*6+")");ticks.appendChild(l);}
-let lastShift=-1,lastDate="";
-function drawClock(p,dayAmt){
+let lastShift=-1,lastDate="",lastSecKey="";
+function drawClock(p,dayAmt,nowMs){
+  const key=p.hour+":"+p.minute+":"+p.second+":"+Math.round(dayAmt*50); if(key===lastSecKey) return; lastSecKey=key;   // only when something changed
   const h=p.hour%12,m=p.minute,s=p.second;
   document.getElementById("hh").setAttribute("transform","rotate("+((h+m/60)*30)+")");
   document.getElementById("mh").setAttribute("transform","rotate("+((m+s/60)*6)+")");
@@ -542,12 +696,13 @@ setTimeout(()=>box.classList.add("show"),300);
 let idleTimer;
 function wakeCursor(){document.body.classList.remove("idle");clearTimeout(idleTimer);
   idleTimer=setTimeout(()=>document.body.classList.add("idle"),CURSOR_HIDE_SECONDS*1000);}
-addEventListener("mousemove",wakeCursor);addEventListener("mousedown",wakeCursor);wakeCursor();
+if(!SCREENSAVER_MODE){addEventListener("mousemove",wakeCursor);addEventListener("mousedown",wakeCursor);wakeCursor();}
 
 /* ================= FULLSCREEN ON CLICK (+ second monitor) ================= */
 async function goFullscreen(){
-  if(document.fullscreenElement) return;
+  if(document.fullscreenElement||document.webkitFullscreenElement) return;
   const el=document.documentElement;
+  if(!el.requestFullscreen&&el.webkitRequestFullscreen){el.webkitRequestFullscreen();return;}   // older Safari
   try{
     const opts={};
     if(PREFER_SECOND_SCREEN && window.getScreenDetails){       // Chrome/Edge: choose the other monitor
@@ -557,7 +712,7 @@ async function goFullscreen(){
     await el.requestFullscreen(opts);                           // otherwise: the monitor the window is on
   }catch(e){ try{await el.requestFullscreen();}catch(_){} }
 }
-if(CLICK_FULLSCREEN) document.addEventListener("click",goFullscreen);
+if(CLICK_FULLSCREEN&&!SCREENSAVER_MODE) document.addEventListener("click",goFullscreen);
 
 /* ================= KEEP SCREEN AWAKE =================
    1) Screen Wake Lock API (needs https, e.g. GitHub Pages).
@@ -578,10 +733,9 @@ async function keepAwake(){
   try{ if("wakeLock" in navigator){ await navigator.wakeLock.request("screen"); } else startFallback(); }
   catch(e){startFallback();}
 }
-document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")keepAwake();});
-keepAwake();
+if(!SCREENSAVER_MODE){document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")keepAwake();});keepAwake();}
 
-requestAnimationFrame(frame);
+startLoop();
 </script>
 </body>
 </html>
